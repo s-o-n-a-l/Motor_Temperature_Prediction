@@ -6,7 +6,8 @@
 #   1. reads the vehicle list and picks the vehicles / variants / groups
 #   2. reads the big monthly CSV files chunk by chunk and reduces them while reading
 #   3. summer statistics: which vehicle is hottest in each month (March-May), from ALL vehicles
-#   4. puts every vehicle on a regular 10-second grid and builds the 15-minute-ahead labels
+#   4. puts every vehicle on a regular 10-second grid, builds the 15-minute-ahead labels and the SLIDING-WINDOW
+#      features (mean / max / min / std of the last 1, 5, 15 minutes, per vehicle, past data only)
 #   5. builds the inputs (derating flag, one-hot state columns, variant), cleans, explores
 #      (summary, distributions, correlation, time series) and SAVES one model-ready table per group
 #
@@ -42,7 +43,7 @@ warnings.filterwarnings("ignore")
 # =====================================================================
 RUN_LABEL = "month5"                              # change for each new batch of months; use THE SAME text in step 2
 CSV_FILES = [                                         # the monthly CSV files; all are joined
-Path("/home/arvr-lab-16/Downloads/motor temperature /month5 _10device_ids/37bdf528-3a79-458d-87b0-735569882e94.csv")
+    Path("/home/arvr-lab-16/Downloads/motor temperature /month5 _10device_ids/37bdf528-3a79-458d-87b0-735569882e94.csv"),
 ]
 CSV_FOLDER = None                                     # or a folder: every .csv inside is used (when CSV_FILES is empty)
 CHUNK_ROWS = 300000                                   # files are read this many rows at a time (smaller = less memory)
@@ -51,7 +52,7 @@ VEHICLE_LIST_SHEET = 0                                # sheet name or number (on
 VEHICLE_LIST_DEVICE_COL = "device_id"
 VEHICLE_LIST_VARIANT_COL = "variant"
 
-VARIANTS = ["12M","9M","55T"]                        # variants to load (text must match the vehicle list); None = every variant in the list
+VARIANTS = ["12M", "9M", "55T"]                        # variants to load (text must match the vehicle list); None = every variant in the list
 CLASS_LABEL = "ALL"                                   # name used in the results (ALL_all for everything, ALL_<group> per group)
 
 # Optional: merge variants into bigger groups, e.g. {"12M": "BUS", "3S": "3W", "4S": "3W"}.
@@ -71,8 +72,8 @@ PREPARED_FOLDER = None                                # None = a folder "prepare
 # The summer (hottest vehicle) tables always use ALL selected vehicles, whatever the sample / month settings.
 
 # Summer season for the "hottest vehicle" tables (months as numbers)
-SUMMER_MONTHS = [5]                             # March, April, May
-FOCUS_MONTH = 1                                      # month printed in detail (hottest vehicles); every summer month is saved to a CSV
+SUMMER_MONTHS = [5]                                   # months used for the hottest-vehicle tables (May)
+FOCUS_MONTH = 5                                       # month printed in detail (hottest vehicles); every summer month is saved to a CSV
 SUMMER_MIN_READINGS = 50                              # a vehicle needs at least this many readings to be listed
 SUMMER_TOP_N = 10
 
@@ -88,6 +89,7 @@ TARGET_CANDIDATES = [
     ("MCU", ["MCU_Temperature"]),
 ]
 TREAT_ZERO_TEMP_AS_MISSING = True                     # a reading of exactly 0 is a default / start-up value, not a temperature
+MAX_PLAUSIBLE_TEMP_C = 160.0                          # clamp/mask sensor fault readings above this temperature (None = off)
 
 # Number inputs (spelling as in your data). Names not found are skipped with a message.
 # Left out on purpose: Vehicle_DTE_Km and MCU_Odometer_Val (they identify a vehicle or
@@ -95,17 +97,20 @@ TREAT_ZERO_TEMP_AS_MISSING = True                     # a reading of exactly 0 i
 NUMERIC_FEATURES = [
     "MCU_HighPowerVoltage", "MCU_HighPowerCurrent", "MCU_Motor_Speed",
     "Torque_Command", "MCU_Motor_Torque_Estimated", "Traction_Torque_Avaliable",
-    "Ambient_Temprature","MCU_DTC_1","MCU_DTC_2","MCU_State",      # dropped if absent or mostly empty
+    "MCU_Speed_Kmph",                                                        # NEW: vehicle speed
+    "Ambient_Temprature", "MCU_DTC_1", "MCU_DTC_2", "MCU_State",             # dropped if absent or mostly empty
     "Pump_Speed", "Pump_Voltage", "Pump_Current", "TCS_Pump_Temperature",   # cooling signals, same rule
 ]
-DERATING = []   # combined into one 0/1 flag
-CATEGORICAL = ["ignition","VCU_Flag"]   # state signals -> 0/1 columns,MCU_Drive_Mode:0-neutral,1-eco,2-boost,3-reverse,4-fault
+DERATING = []                                         # combined into one 0/1 flag (removed)
+CATEGORICAL = ["ignition", "VCU_Flag", "gun_detection_1", "gun_detection_2", "tcs_target_value"]   # state signals -> 0/1 columns
 PACKET_FIELDS = ["packet_type", "packet_status"]      # printed for inspection; see next line
 USE_PACKET_FIELDS_AS_INPUTS = False                   # False = use them for cleaning only (recommended)
 
 # Rows to drop or keep by state. Values are compared as upper-case text.
 #   "ignition": {"include": ["1"]},   "MCU_Drive_Mode": {"exclude": ["0"]},   "packet_status": {"include": ["L"]}
 STATE_FILTERS = {}
+STATE_RARE_SHARE = 0.01                  # a state value used in less than this share of a group's rows is merged into "OTHER"
+STATE_TOP_VALUES_SHOWN = 30              # how many values of each state signal are printed with their counts
 
 MAX_DAYS_FROM_MEDIAN = 200               # packets dated farther than this from the middle of the data are dropped
 VALID_FROM, VALID_TO = None, None        # optional hard limits, e.g. "2026-01-01", "2026-06-30"
@@ -118,15 +123,24 @@ HORIZON_MIN = 15         # predict this many minutes ahead
 MIN_COVERAGE = 0.3       # a signal present in less than 30% of a group's rows is dropped
 MIN_ROWS_PER_GROUP = 300
 
+# Several packets can fall into one 10-second slot. Numeric sensor signals are AVERAGED in the slot; the signals
+# listed here are code-like numbers (a mean of codes means nothing), so the LAST value is kept for them.
+NUMERIC_LAST = ["MCU_DTC_1", "MCU_DTC_2", "MCU_State"]
+
+# Rate of change of the Motor and MCU temperatures (derived, not in the CAN data): degrees C per minute,
+# (temperature now - temperature m minutes ago) / m. Past data only. If there is no reading m minutes ago
+# (start of a vehicle's data, or after a long gap) the rate is set to 0, so no rows are lost.
+USE_RATE_FEATURES = True
+RATE_MINUTES = [1, 5, 15]
+
 # Sliding-window features: statistics of the LAST few minutes of a signal, per vehicle, on the 10-second grid.
 # Only past data is used (a trailing window ends at the current row), so nothing from the future leaks in.
 USE_SLIDING_WINDOWS = True
-WINDOW_MINUTES = [1, 5, 15]                           # window lengths in minutes
+WINDOW_MINUTES = [1, 5, 15, 30]                       # window lengths in minutes
 WINDOW_STATS = ["mean", "max"]                        # any of: "mean", "max", "min", "std"
 WINDOW_ON_TARGETS = True                              # also for the motor and MCU temperature themselves
-WINDOW_SIGNALS = ["MCU_HighPowerCurrent", "MCU_HighPowerVoltage", "MCU_Motor_Speed", "Torque_Command"]   # other signals (skipped if absent / dropped)
+WINDOW_SIGNALS = ["MCU_HighPowerCurrent", "MCU_HighPowerVoltage", "MCU_Motor_Speed", "Torque_Command", "MCU_Speed_Kmph"]   # other signals (skipped if absent / dropped)
 WINDOW_MINUS_MEAN = True                              # also "signal now minus its window mean" (rising / falling indicator)
-
 
 # Exploration (summary statistics, distributions, correlations)
 RUN_EDA = True
@@ -303,7 +317,7 @@ if not_found:
 
 all_target_names = [n for _, cands in TARGET_CANDIDATES for n in cands]
 STATE_SIGNALS = list(dict.fromkeys(CATEGORICAL + PACKET_FIELDS + list(STATE_FILTERS.keys())))
-wanted_all = list(dict.fromkeys(all_target_names + NUMERIC_FEATURES + STATE_SIGNALS))
+wanted_all = list(dict.fromkeys(all_target_names + NUMERIC_FEATURES + DERATING + STATE_SIGNALS))
 num_names = [s_ for s_ in wanted_all if s_ not in STATE_SIGNALS]
 cat_ids = sorted(keep_ids)                                   # fixed categories for the device_id column
 sample_cut = None if not VEHICLE_SAMPLE_FRACTION else int(round(10000 * VEHICLE_SAMPLE_FRACTION))
@@ -346,7 +360,7 @@ def chunk_times(chunk, cm):
 
 cache_key = hashlib.md5(repr((
     [(f.name, f.stat().st_size) for f in files], sorted(keep_ids), VEHICLE_SAMPLE_FRACTION, LOAD_MONTHS,
-    PRE_AGGREGATE, SUMMER_MONTHS, "summer-by-month-v2", VALID_FROM, VALID_TO, GRID_SEC, TREAT_ZERO_TEMP_AS_MISSING, wanted_all,
+    PRE_AGGREGATE, SUMMER_MONTHS, "summer-by-month-v2", "slot-mean-v1", NUMERIC_LAST, VALID_FROM, VALID_TO, GRID_SEC, TREAT_ZERO_TEMP_AS_MISSING, wanted_all,
     STATE_SIGNALS, PREFER_DATE_TIME, DATE_COL, CLOCK_COL, TIMESTAMP_COL, DEVICE_COL)).encode()).hexdigest()[:12]
 cache_dir = Path(CACHE_FOLDER) if CACHE_FOLDER else Path(BASE_DIR) / "cache"
 cache_path = cache_dir / f"loaded_{RUN_LABEL}_{cache_key}.pkl"
@@ -430,6 +444,8 @@ for f in files_to_read:
             for name in all_target_names:
                 if name in s.columns:
                     z = (s[name] == 0)
+                    if MAX_PLAUSIBLE_TEMP_C is not None:
+                        z = z | (s[name] > MAX_PLAUSIBLE_TEMP_C) | (s[name] < -20.0)
                     zero_count[name] += int(z.sum())
                     s[name] = s[name].mask(z)
 
@@ -461,7 +477,15 @@ for f in files_to_read:
         if PRE_AGGREGATE:                                    # same result as the later grid step, far fewer rows
             s = s.sort_values("_t", kind="stable")
             s["_t"] = s["_t"].dt.floor(f"{GRID_SEC}s")
-            s = s.groupby([DEVICE_COL, "_t"], sort=False).last().reset_index()
+            g_slot = s.groupby([DEVICE_COL, "_t"], sort=False)
+            mean_cols = [c for c in num_names if c in s.columns and c not in NUMERIC_LAST]
+            last_cols = [c for c in s.columns if c not in mean_cols and c not in (DEVICE_COL, "_t")]
+            pieces = []
+            if mean_cols:
+                pieces.append(g_slot[mean_cols].mean().astype("float32"))       # numeric sensors: mean of the slot
+            if last_cols:
+                pieces.append(g_slot[last_cols].last())                          # state codes, code-like numbers: last value
+            s = pd.concat(pieces, axis=1).reset_index()
         s[DEVICE_COL] = pd.Categorical(s[DEVICE_COL], categories=cat_ids)
         r_file += len(s)
         frames.append(s)
@@ -501,32 +525,40 @@ for s_ in wanted_all:
 if not frames:
     print("Nothing is left for the models (check LOAD_MONTHS, VALID_FROM / VALID_TO and VEHICLE_SAMPLE_FRACTION).")
     sys.exit(1)
+# packets with a wrong device clock: far from the (sampled) middle of the data. Filtered frame by frame,
+# so no extra copy of the whole table is made.
+n_all = sum(len(f_) for f_ in frames)
+step = max(1, n_all // 1000000)
+t_sample = np.concatenate([f_["_t"].values[::step] for f_ in frames])
+centre = pd.Series(t_sample).sort_values().iloc[len(t_sample) // 2]
+print("Time range:", min(f_["_t"].min() for f_ in frames), "to", max(f_["_t"].max() for f_ in frames))
+limit_ = pd.Timedelta(days=MAX_DAYS_FROM_MEDIAN)
+n_far = 0
+for i_, f_ in enumerate(frames):
+    far_ = ((f_["_t"] - centre).abs() > limit_).values
+    if far_.any():
+        n_far += int(far_.sum())
+        frames[i_] = f_[~far_]
+if n_far:
+    print(f"Dropped {n_far} packets dated more than {MAX_DAYS_FROM_MEDIAN} days from the middle "
+          "of the data (wrong device clock?).")
+frames = [f_ for f_ in frames if len(f_)]
 sig = pd.concat(frames, ignore_index=True)
 del frames
 for n in num_names:
     if n in sig.columns:
         sig[n] = sig[n].astype("float32")
-print("Time range:", sig["_t"].min(), "to", sig["_t"].max())
-
-# packets with a wrong device clock: far from the (sampled) middle of the data
-step = max(1, len(sig) // 1000000)
-centre = pd.Series(sig["_t"].values[::step]).sort_values().iloc[len(sig[::step]) // 2]
-far = ((sig["_t"] - centre).abs() > pd.Timedelta(days=MAX_DAYS_FROM_MEDIAN)).values
-if far.any():
-    print(f"Dropped {int(far.sum())} packets dated more than {MAX_DAYS_FROM_MEDIAN} days from the middle "
-          "of the data (wrong device clock?).")
-    sig = sig[~far].reset_index(drop=True)
+if n_far:
     print("Time range now:", sig["_t"].min(), "to", sig["_t"].max())
-del far
 
 # state signals are stored as codes: show their values, keep the code -> text lists
 cat_signals = [s_ for s_ in STATE_SIGNALS if s_ in sig.columns]
 STATE_LABELS = {}
 for s_ in cat_signals:
     STATE_LABELS[s_] = sorted(state_codes[s_], key=state_codes[s_].get)
-    vc = sig[s_].value_counts(dropna=False).head(8)
+    vc = sig[s_].value_counts(dropna=False).head(STATE_TOP_VALUES_SHOWN)
     names = [STATE_LABELS[s_][int(i)] if i == i else "NaN" for i in vc.index]
-    print(f"\nState signal {s_} (top values):")
+    print(f"\nState signal {s_} (top {STATE_TOP_VALUES_SHOWN} values, {sig[s_].nunique()} different values in all):")
     print(pd.Series(vc.values, index=names, name="count").to_string())
 found = [s_ for s_ in wanted_all if s_ in sig.columns]
 num_signals = [s_ for s_ in found if s_ not in cat_signals]
@@ -645,11 +677,16 @@ else:
         print(sub.groupby("_variant").agg(vehicles=(DEVICE_COL, "nunique"),
                                           hottest_max=("max_temp", "max"),
                                           mean_of_vehicle_mean=("mean_temp", "mean")).round(1).to_string())
+
 # =====================================================================
 # 4. ALIGN PACKETS ON A REGULAR GRID, BUILD 15-MIN LABELS (per vehicle)
 # =====================================================================
+def rate_names():
+    return [f"{t}_rate_{m}m" for t in TARGETS for m in RATE_MINUTES] if USE_RATE_FEATURES else []
+
 
 def window_spec(num_cols):
+    """(new column name, base signal, statistic, minutes) for every sliding-window feature."""
     if not USE_SLIDING_WINDOWS:
         return []
     names = list(dict.fromkeys((TARGETS if WINDOW_ON_TARGETS else []) + list(WINDOW_SIGNALS)))
@@ -664,17 +701,26 @@ def window_spec(num_cols):
                 spec.append((f"{sgl}_minus_mean_{m}m", sgl, "minus_mean", m))
     return spec
 
+
 def align_vehicle(g, num_cols, cat_cols):
     g = g.sort_values("_t")
     slot = g["_t"].dt.floor(f"{GRID_SEC}s")
     cols = num_cols + cat_cols
-    agg = g.groupby(slot)[cols].last()                 # last non-empty value per signal per slot
+    gs = g.groupby(slot)
+    mean_cols = [c for c in num_cols if c not in NUMERIC_LAST]
+    last_cols = [c for c in num_cols if c in NUMERIC_LAST] + cat_cols
+    pieces = []
+    if mean_cols:
+        pieces.append(gs[mean_cols].mean())            # numeric sensor signals: mean of the packets in the slot
+    if last_cols:
+        pieces.append(gs[last_cols].last())            # state codes and code-like numbers: last non-empty value
+    agg = pd.concat(pieces, axis=1)[cols]
     grid = pd.date_range(agg.index.min(), agg.index.max(), freq=f"{GRID_SEC}s")
     agg = agg.reindex(grid)
     agg = agg.ffill(limit=FILL_ROWS)                   # carry forward at most FILL_SEC
     for t in TARGETS:                                  # label: value exactly 15 min later on the grid
         agg[f"{t}_future"] = agg[t].shift(-STEPS_AHEAD)
-        spec = window_spec(num_cols)
+    spec = window_spec(num_cols)
     if spec:                                           # trailing windows on the regular grid (past + current row only)
         new, rolls = {}, {}
         for name, sgl, st, m in spec:
@@ -692,6 +738,16 @@ def align_vehicle(g, num_cols, cat_cols):
                 new[name] = r.std(ddof=0)
             elif st == "minus_mean":
                 new[name] = agg[sgl] - r.mean()
+        agg = pd.concat([agg, pd.DataFrame(new, index=agg.index).astype("float32")], axis=1)
+    if USE_RATE_FEATURES:                              # derived: rate of change of the temperatures, degrees C per minute
+        rate_new = {}
+        for t in TARGETS:
+            s_t = agg[t]
+            for m in RATE_MINUTES:
+                n = max(1, int(round(m * 60 / GRID_SEC)))
+                lag = s_t.ffill(limit=n).shift(n)      # the reading about m minutes ago
+                rate_new[f"{t}_rate_{m}m"] = ((s_t - lag) / m).fillna(0.0)
+        agg = pd.concat([agg, pd.DataFrame(rate_new, index=agg.index).astype("float32")], axis=1)
     agg = agg[agg[cols].notna().any(axis=1)]           # drop slots with nothing at all
     agg.index.name = "_t"
     return agg.reset_index()
@@ -752,7 +808,7 @@ def explore(label, data, sig_cols, present, safe):
     fig.savefig(os.path.join(BASE_DIR, f"out_distributions_{safe}_{RUN_LABEL}.png"), dpi=110)
     plt.close(fig)
 
-    corr_cols = sig_cols + change_cols
+    corr_cols = sig_cols + (["is_derating"] if "is_derating" in d.columns else []) + change_cols
     corr = d[corr_cols].corr()
     corr.round(3).to_csv(os.path.join(BASE_DIR, f"out_correlation_{safe}_{RUN_LABEL}.csv"))
     fig, ax = plt.subplots(figsize=(max(6, 0.6 * len(corr_cols) + 3), max(5, 0.6 * len(corr_cols) + 2)))
@@ -812,24 +868,31 @@ def prepare_group(label, frame, variant_as_input):
     cat_cols = [c for c in cat_signals if c in frame.columns]
 
     # ---- align every vehicle ----
-    parts = []
+    parts, n_aligned = [], 0
+    notna_count = pd.Series(0.0, index=num_cols)
+    must_have = TARGETS + [f"{t}_future" for t in TARGETS]
     for dev, g in frame.groupby(DEVICE_COL, observed=True):
         a = align_vehicle(g, num_cols, cat_cols)
-        a[DEVICE_COL] = dev
-        parts.append(a)
+        n_aligned += len(a)
+        notna_count = notna_count.add(a[num_cols].notna().sum(), fill_value=0)     # coverage over ALL grid rows
+        a = a[a[must_have].notna().all(axis=1)]        # rows without a current temperature or a 15-min label are never used
+        parts.append(a.assign(**{DEVICE_COL: dev}))
+    if not parts or n_aligned == 0:
+        print("  Skipping: nothing to align.")
+        return None
     data = pd.concat(parts, ignore_index=True)
     del parts
     data["_variant"] = data[DEVICE_COL].map(variant_of).astype("category")
     for c in cat_cols:                                 # state codes -> text labels (missing = UNKNOWN)
         data[c] = codes_to_labels(data[c].values, STATE_LABELS[c])
-    print(f"  after alignment: {len(data)} rows")
+    print(f"  after alignment: {n_aligned} grid rows, {len(data)} of them have a current temperature and both 15-min labels")
 
     # ---- keep signals this group really has ----
-    cover = data[num_cols].notna().mean()
+    cover = notna_count / n_aligned
     drop = [c for c in num_cols if cover[c] < MIN_COVERAGE and c not in TARGETS]
     if drop:
         print("  dropped mostly-empty signals:", {c: round(float(cover[c]), 2) for c in drop})
-    feats = [c for c in num_cols if c not in drop ]   # raw derating columns only feed the 0/1 flag
+    feats = [c for c in num_cols if c not in drop and c not in DERATING]   # raw derating columns only feed the 0/1 flag
 
     # ---- state filters ----
     for c in cat_cols:
@@ -846,23 +909,28 @@ def prepare_group(label, frame, variant_as_input):
         data = data[keep]
 
     # ---- derating flag and one-hot state columns ----
-    #der = [c for c in DERATING if c in data.columns]
+    der = [c for c in DERATING if c in data.columns]
     inputs = [c for c in feats]
     wmap = {name: base for name, base, _, _ in window_spec(num_cols)}
     win_feats = [c for c, b in wmap.items() if b not in drop and c in data.columns]
     inputs += win_feats
+    rate_feats = [c for c in rate_names() if c in data.columns]
+    inputs += rate_feats
+    if rate_feats:
+        print(f"  rate-of-change features added: {rate_feats}")
     if win_feats:
-        print(f"  sliding-window features added: {len(win_feats)}")
-    #if der:
-    #    data["is_derating"] = (data[der].fillna(0) > 0).any(axis=1).astype(float)
-     #   inputs.append("is_derating")
+        print(f"  sliding-window features added: {len(win_feats)} (windows {WINDOW_MINUTES} min, stats {WINDOW_STATS}"
+              f"{' + minus_mean' if WINDOW_MINUS_MEAN else ''})")
+    if der:
+        data["is_derating"] = (data[der].fillna(0) > 0).any(axis=1).astype(float)
+        inputs.append("is_derating")
     onehot = [c for c in CATEGORICAL] + (PACKET_FIELDS if USE_PACKET_FIELDS_AS_INPUTS else [])
     for c in onehot:
         if c not in data.columns:
             continue
         lvl_obj = data[c].astype(object)
         freq = lvl_obj.value_counts(normalize=True)
-        rare = freq[freq < 0.01].index
+        rare = freq[freq < STATE_RARE_SHARE].index
         lvl = lvl_obj.where(~lvl_obj.isin(rare), "OTHER")
         dm = pd.get_dummies(lvl, prefix=c, dtype="float32")
         data = pd.concat([data, dm], axis=1)
@@ -889,7 +957,7 @@ def prepare_group(label, frame, variant_as_input):
     print(f"  inputs ({len(inputs)}): {inputs}")
 
     if RUN_EDA:
-        explore(label, data, feats, cover, safe)
+        explore(label, data, feats + rate_feats, cover, safe)
 
     # ---- save the model-ready table for step 2 ----
     keep_cols = list(dict.fromkeys([DEVICE_COL, "_t", "_variant"] + inputs + TARGETS + [f"{t}_future" for t in TARGETS]))
@@ -904,7 +972,7 @@ def prepare_group(label, frame, variant_as_input):
         out.head(SAVE_SAMPLE_CSV_ROWS).to_csv(sample_path, index=False)
     print(f"  saved {len(out)} rows x {len(keep_cols)} columns to {path}")
     return {"label": label, "safe": safe, "file": str(path), "sample_csv": sample_path, "inputs": inputs,
-            "rows": int(len(out)), "vehicles": int(out[DEVICE_COL].nunique()),
+            "rows": int(len(out)), "vehicles": int(out[DEVICE_COL].nunique()), "window_features": len(win_feats), "rate_features": len(rate_feats),
             "variants": sorted(out["_variant"].astype(str).unique().tolist())}
 
 
@@ -932,7 +1000,9 @@ if not entries:
     sys.exit(1)
 
 index = {"run_label": RUN_LABEL, "device_col": DEVICE_COL, "targets": TARGETS, "grid_sec": GRID_SEC,
-         "horizon_min": HORIZON_MIN, "class_label": CLASS_LABEL, "groups": entries}
+         "horizon_min": HORIZON_MIN, "class_label": CLASS_LABEL, "groups": entries,
+         "sliding_windows": {"enabled": USE_SLIDING_WINDOWS, "minutes": WINDOW_MINUTES, "stats": WINDOW_STATS,
+                             "minus_mean": WINDOW_MINUS_MEAN}}
 index_path = PREPARED_DIR / f"prepared_index_{RUN_LABEL}.json"
 with open(index_path, "w") as fh:
     json.dump(index, fh, indent=2)
@@ -941,4 +1011,4 @@ banner("PRE-PROCESSING DONE")
 print(pd.DataFrame([{k: e[k] for k in ("label", "rows", "vehicles", "variants")} for e in entries]).to_string(index=False))
 print(f"\nPrepared tables and index: {PREPARED_DIR}")
 print(f"Other results (files starting with out_) are in the folder of this script.")
-print("Next step: training_validation_testing_mcu_motor_temp_pred.py")
+print("Next step:  python3 training_validation_testing_mcu_motor_temp_pred.py")
