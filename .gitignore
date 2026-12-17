@@ -44,3 +44,6 @@ results_month5_all10deviceids/
 *.parquet
 *.zip
 *.xlsx
+
+out_*
+prepared_*
